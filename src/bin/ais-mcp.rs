@@ -38,7 +38,7 @@ const USAGE: &str = "\
 ais-mcp — AIS Runner's MCP server (stdio)
 
 USAGE:
-    ais-mcp [--project <dir>]
+    ais-mcp [mcp] [--project <dir>]
 
 OPTIONS:
     --project <dir>   Project the tools use when a call names none.
@@ -813,6 +813,8 @@ fn parse_args() -> Result<Option<String>, String> {
                 eprint!("{USAGE}");
                 std::process::exit(0);
             }
+            // The installer starts every server as `<command> mcp`.
+            "mcp" => {}
             "--project" => {
                 project = Some(args.next().ok_or("--project requires a value")?);
             }
