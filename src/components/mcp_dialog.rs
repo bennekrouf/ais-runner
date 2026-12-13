@@ -1,13 +1,21 @@
-//! How to use AIS Runner from Claude: what to paste, and where.
+//! How to use AIS Runner from Claude: adds it to the clients on this computer,
+//! and takes it out again.
 //!
 //! The server is `ais-mcp`, a separate executable shipped next to the app
 //! (inside the .app on macOS, in the install folder on Windows, in the tarball
 //! on Linux). Its path is read from where this app runs rather than written
-//! down, so the snippet is right wherever it was installed, and in a
-//! development build once `ais-mcp` has been built next to it.
+//! down, so what is added is right wherever it was installed, and in a
+//! development build once `ais-mcp` has been built next to it. The kit's own
+//! connect window needs a newer Dioxus than this app runs, so this one is drawn
+//! here over the kit's installer.
 
-use dioxus::prelude::*;
+use std::collections::HashMap;
 use std::path::PathBuf;
+
+use desktop_kit::mcp::clients::{self, Client, State};
+use dioxus::prelude::*;
+
+const ID: &str = "ais-runner";
 
 /// `ais-mcp` next to this executable.
 fn server() -> PathBuf {
@@ -18,43 +26,42 @@ fn server() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-/// The `mcpServers` entry for Claude Desktop's config file. Built with serde
-/// so a Windows path's backslashes arrive escaped.
-pub fn desktop_config(command: &str) -> String {
-    let config = serde_json::json!({ "mcpServers": { "ais-runner": { "command": command } } });
-    serde_json::to_string_pretty(&config).unwrap_or_default()
-}
-
-/// The one line that adds it to Claude Code, for every project.
-pub fn code_command(command: &str) -> String {
-    format!("claude mcp add ais-runner --scope user -- \"{command}\"")
-}
-
-/// The one line that adds it to Codex. Its CLI, IDE extension and app share
-/// one list of servers, each one there for every project.
-pub fn codex_command(command: &str) -> String {
-    format!("codex mcp add ais-runner -- \"{command}\"")
-}
-
-/// Where Claude Desktop keeps its config.
-fn desktop_config_path() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "%APPDATA%\\Claude\\claude_desktop_config.json"
-    } else if cfg!(target_os = "macos") {
-        "~/Library/Application Support/Claude/claude_desktop_config.json"
-    } else {
-        "~/.config/Claude/claude_desktop_config.json"
-    }
-}
-
 #[component]
 pub fn McpDialog(on_close: EventHandler<()>) -> Element {
     let server = server();
     let found = server.is_file();
-    let command = server.to_string_lossy().into_owned();
-    let desktop = desktop_config(&command);
-    let code = code_command(&command);
-    let codex = codex_command(&command);
+    let command = use_signal(move || server.to_string_lossy().into_owned());
+    let mut states = use_signal(|| None::<Vec<(Client, State)>>);
+    let mut busy = use_signal(|| None::<Client>);
+    let mut failed = use_signal(HashMap::<Client, String>::new);
+    let mut changed = use_signal(|| false);
+
+    use_future(move || async move {
+        let c = command.peek().clone();
+        states.set(Some(clients::states(ID, &c).await));
+    });
+
+    let act = move |client: Client, install: bool| {
+        spawn(async move {
+            busy.set(Some(client));
+            failed.write().remove(&client);
+            let c = command.peek().clone();
+            let done = if install {
+                clients::install(client, ID, &c).await
+            } else {
+                clients::uninstall(client, ID).await
+            };
+            match done {
+                Ok(()) => changed.set(true),
+                Err(why) => {
+                    failed.write().insert(client, why);
+                }
+            }
+            states.set(Some(clients::states(ID, &c).await));
+            busy.set(None);
+        });
+    };
+
     rsx! {
         div { id: "dialog-backdrop", onclick: move |_| on_close.call(()) }
         div { class: "mcp-dialog",
@@ -78,24 +85,32 @@ pub fn McpDialog(on_close: EventHandler<()>) -> Element {
                         " first."
                     }
                 }
-                p { class: "dialog-label", "1 · Claude Desktop" }
-                p { class: "dialog-hint",
-                    "Settings → Developer → Edit Config, paste this in and save, then quit Claude and open it \
-                     again. If the file already has an mcpServers section, add just the ais-runner entry to it."
+                match states() {
+                    None => rsx! { p { class: "dialog-hint", "Looking at what is on this computer…" } },
+                    Some(list) => rsx! {
+                        for (client, state) in list {
+                            ClientRow {
+                                client,
+                                state,
+                                busy: busy() == Some(client),
+                                locked: busy().is_some() || !found,
+                                error: failed.read().get(&client).cloned(),
+                                on_install: move |_| act(client, true),
+                                on_uninstall: move |_| act(client, false),
+                            }
+                        }
+                    },
                 }
-                Snippet { text: desktop.clone() }
-                p { class: "dialog-hint mcp-path", "The file: {desktop_config_path()}" }
-                p { class: "dialog-label", "2 · Claude Code" }
-                p { class: "dialog-hint", "Run this once in a terminal:" }
-                Snippet { text: code.clone() }
-                p { class: "dialog-label", "3 · Codex" }
-                p { class: "dialog-hint", "Run this once in a terminal:" }
-                Snippet { text: codex.clone() }
-                p { class: "dialog-label", "4 · Try it" }
+                if changed() {
+                    p { class: "dialog-hint mcp-note",
+                        "Done. Quit Claude and open it again, or start a new Claude Code or Codex session, \
+                         for AIS Runner to appear."
+                    }
+                }
+                p { class: "dialog-label", "Try it" }
                 p { class: "dialog-hint",
                     "Start Azurite and ▶ func here as usual, then ask: “Why did the last run of my order workflow \
-                     fail?” Tools follow the project last opened here; add \"args\": [\"--project\", \"…\"] to \
-                     the entry to pin one."
+                     fail?” Tools follow the project last opened here."
                 }
                 p { class: "dialog-hint mcp-note",
                     "Claude in the browser (claude.ai) can’t use this: it only connects to servers on the internet, \
@@ -106,22 +121,50 @@ pub fn McpDialog(on_close: EventHandler<()>) -> Element {
     }
 }
 
-/// A block of text to paste somewhere else, with its own Copy button.
+/// One client: what it has of AIS Runner, and the button that changes it.
 #[component]
-fn Snippet(text: String) -> Element {
-    let mut copied = use_signal(|| false);
-    let to_copy = text.clone();
+fn ClientRow(
+    client: Client,
+    state: State,
+    busy: bool,
+    locked: bool,
+    error: Option<String>,
+    on_install: EventHandler<()>,
+    on_uninstall: EventHandler<()>,
+) -> Element {
+    let status = match &state {
+        State::Missing => "Not on this computer".to_string(),
+        State::Absent => "Not added yet".to_string(),
+        State::Installed => "Added ✓".to_string(),
+        State::Elsewhere(path) => format!("Added, but it starts another copy: {path}"),
+        State::Unreadable(why) => format!("Could not be read: {why}"),
+    };
     rsx! {
-        div { class: "mcp-snippet-wrap",
-            pre { class: "mcp-snippet", "{text}" }
-            button {
-                class: "view-btn mcp-copy",
-                onclick: move |_| {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        copied.set(cb.set_text(to_copy.clone()).is_ok());
+        div { class: "mcp-client",
+            div { class: "mcp-client-info",
+                p { class: "dialog-label", "{client.name()}" span { class: "dialog-hint", " · {client.about()}" } }
+                p { class: "dialog-hint", "{status}" }
+                if let Some(why) = error {
+                    p { class: "dialog-hint mcp-error", "{why}" }
+                }
+            }
+            div { class: "mcp-client-actions",
+                if state.installable() {
+                    button {
+                        class: "view-btn",
+                        disabled: locked,
+                        onclick: move |_| on_install.call(()),
+                        if busy { "…" } else if state.added() { "Update" } else { "Add" }
                     }
-                },
-                if copied() { "Copied ✓" } else { "Copy" }
+                }
+                if state.added() {
+                    button {
+                        class: "view-btn",
+                        disabled: locked,
+                        onclick: move |_| on_uninstall.call(()),
+                        "Remove"
+                    }
+                }
             }
         }
     }
@@ -132,25 +175,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_desktop_entry_starts_the_server_next_to_the_app() {
-        let path = "/Applications/AIS Runner.app/Contents/MacOS/ais-mcp";
-        let config: serde_json::Value = serde_json::from_str(&desktop_config(path)).unwrap();
-        assert_eq!(config["mcpServers"]["ais-runner"]["command"], path);
-        let win = r"C:\Users\me\AppData\Local\Programs\AIS Runner\ais-mcp.exe";
-        let config: serde_json::Value = serde_json::from_str(&desktop_config(win)).unwrap();
-        assert_eq!(config["mcpServers"]["ais-runner"]["command"], win);
-        assert_eq!(
-            code_command(path),
-            "claude mcp add ais-runner --scope user -- \"/Applications/AIS Runner.app/Contents/MacOS/ais-mcp\""
-        );
+    fn the_server_is_looked_for_next_to_the_app() {
         assert!(server().ends_with(format!("ais-mcp{}", std::env::consts::EXE_SUFFIX)));
-    }
-
-    #[test]
-    fn the_codex_command_quotes_a_path_with_spaces() {
-        assert_eq!(
-            codex_command("/A B/ais-runner"),
-            "codex mcp add ais-runner -- \"/A B/ais-runner\""
-        );
     }
 }
