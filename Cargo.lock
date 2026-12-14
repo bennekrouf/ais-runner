@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "ais-runner"
-version = "0.5.69"
+version = "0.5.70"
 dependencies = [
  "ais-chain",
  "ais-core",
